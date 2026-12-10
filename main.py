@@ -5,11 +5,12 @@ import json
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -166,13 +167,13 @@ OPENAI_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search the internet and Wikipedia for up-to-date facts, release dates, news, prices, or events.",
+            "description": "Search Google News, DuckDuckGo, and Wikipedia for up-to-date facts, release dates, news, prices, or events.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Concise search query (use English for international games/tech, Vietnamese for local news).",
+                        "description": "Short 2-6 word search query (use English keywords for games/tech/AI, Vietnamese for Vietnam news).",
                     }
                 },
                 "required": ["query"],
@@ -226,8 +227,9 @@ def build_effective_system_prompt() -> str:
         f"Current date and time: {today_str}.\n"
         "CRITICAL RULES FOR REAL-TIME & POST-CUTOFF FACTS:\n"
         "1. Your static knowledge stops in early 2026, while today is later in 2026 or beyond. "
-        "For ANY question about release dates, game updates, news, current events, prices, or recent announcements, "
-        "you MUST call `web_search` (using concise English keywords for international games/tech, or Vietnamese keywords for local news) BEFORE answering.\n"
+        "For ANY question about release dates, game updates, AI models, news, current events, prices, or recent announcements, "
+        "you MUST call `web_search` with a short 2-6 word English query (e.g. 'Silksong Sea of Sorrow release date') BEFORE answering "
+        "(only use Vietnamese keywords for Vietnam-specific local news).\n"
         "2. Never claim something has not been announced or released without searching first.\n"
         "3. Summarize directly from the `web_search` results and include clickable markdown source links. "
         "If `web_search` fails or returns no results, state clearly that live web search could not retrieve current data instead of guessing from old knowledge."
@@ -322,6 +324,35 @@ class _DDGLiteParser(HTMLParser):
             self._snippet.append(data)
 
 
+async def _search_google_news(session: aiohttp.ClientSession, query: str) -> list[str]:
+    lines: list[str] = []
+    encoded = quote_plus(query)
+    feeds = [
+        f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en",
+        f"https://news.google.com/rss/search?q={encoded}&hl=vi&gl=VN&ceid=VN:vi",
+    ]
+    for feed_url in feeds:
+        try:
+            async with session.get(feed_url, headers=BROWSER_HEADERS) as resp:
+                if resp.status != 200:
+                    continue
+                xml_text = await resp.text()
+            root = ET.fromstring(xml_text)
+            for item in root.findall("./channel/item")[:4]:
+                title = (item.findtext("title") or "").strip()
+                link = (item.findtext("link") or "").strip()
+                pub_date = (item.findtext("pubDate") or "").strip()[:16]
+                raw_desc = item.findtext("description") or ""
+                clean_desc = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw_desc)).split())
+                if title and link:
+                    date_str = f" [{pub_date}]" if pub_date else ""
+                    extra = f" — {clean_desc[:180]}" if clean_desc else ""
+                    lines.append(f"- [Google News]{date_str} {title} ({link}){extra}")
+        except Exception:
+            continue
+    return lines[:5]
+
+
 async def _search_ddg_lite(session: aiohttp.ClientSession, query: str) -> list[str]:
     try:
         async with session.post(
@@ -334,7 +365,7 @@ async def _search_ddg_lite(session: aiohttp.ClientSession, query: str) -> list[s
             page = await resp.text()
         parser = _DDGLiteParser()
         parser.feed(page)
-        return [f"- [Web] {r['title']} ({r['href']}): {r['body']}" for r in parser.results[:4]]
+        return [f"- [Web] {r['title']} ({r['href']}): {r['body']}" for r in parser.results[:3]]
     except Exception:
         return []
 
@@ -368,17 +399,18 @@ async def _search_wikipedia(session: aiohttp.ClientSession, query: str) -> list[
 
 
 async def web_search(query: str) -> str:
-    """Tìm kiếm thông tin mới nhất trên internet và Wikipedia."""
+    """Search Google News, DuckDuckGo, and Wikipedia using short keywords (2-6 words)."""
     print(f"[SEARCH] Query: {query}")
-    timeout = aiohttp.ClientTimeout(total=4.0)
+    timeout = aiohttp.ClientTimeout(total=6.5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        ddg_res, wiki_res = await asyncio.gather(
+        news_res, ddg_res, wiki_res = await asyncio.gather(
+            _search_google_news(session, query),
             _search_ddg_lite(session, query),
             _search_wikipedia(session, query),
         )
 
-    combined = ddg_res + wiki_res
-    print(f"[SEARCH] Found {len(combined)} results (DDG={len(ddg_res)}, Wiki={len(wiki_res)})")
+    combined = news_res[:4] + ddg_res[:2] + wiki_res[:2]
+    print(f"[SEARCH] Found {len(combined)} results (News={len(news_res)}, DDG={len(ddg_res)}, Wiki={len(wiki_res)})")
     if not combined:
         return "SEARCH_EMPTY: Không lấy được kết quả từ công cụ tìm kiếm trực tuyến. Hãy báo rõ cho người dùng biết không truy xuất được dữ liệu mới, tuyệt đối không đoán từ dữ liệu cũ."
     return "\n".join(combined[:6])
@@ -388,7 +420,7 @@ async def read_webpage(url: str) -> str:
     """Chỉ dùng khi người dùng gửi trực tiếp một đường dẫn URL cụ thể để đọc nội dung."""
     if not url.startswith(("http://", "https://")):
         return "URL không hợp lệ."
-    timeout = aiohttp.ClientTimeout(total=4.5)
+    timeout = aiohttp.ClientTimeout(total=5.0)
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=BROWSER_HEADERS) as session:
             async with session.get(f"https://r.jina.ai/{url}") as resp:
@@ -923,4 +955,4 @@ async def on_message(message: discord.Message):
 
 
 if __name__ == "__main__":
-    bot.run(DISCORD_TOKEN)a
+    bot.run(DISCORD_TOKEN)
