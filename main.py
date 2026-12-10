@@ -8,9 +8,8 @@ import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -43,14 +42,15 @@ if not DISCORD_TOKEN or not GEMINI_API_KEY:
 
 ai_client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=12_000),
+    http_options=types.HttpOptions(timeout=18_000),
 )
 
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_SESSIONS = 30
 MAX_HISTORY_TURNS = 10
 MAX_HISTORY_ITEM_CHARS = 1800
-HARD_TIMEOUT_SEC = 32.0
+HARD_TIMEOUT_SEC = 40.0
+STEP_TIMEOUT_SEC = 18.0
 
 GEMINI_TIERS = [
     "gemini-3.5-flash-lite",
@@ -153,6 +153,7 @@ is_persona_active = False
 current_persona_name = "Mặc định (Trợ lý Q&A)"
 current_custom_prompt = CUSTOM_BASE_PROMPT
 channel_histories: OrderedDict[int, list[dict[str, str]]] = OrderedDict()
+search_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
@@ -167,13 +168,13 @@ OPENAI_TOOLS_SCHEMA = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search Google News, DuckDuckGo, and Wikipedia for up-to-date facts, release dates, news, prices, or events.",
+            "description": "Search news and Wikipedia for ONE topic/entity at a time using short 2-4 word English keywords (e.g. 'Claude Opus 5.5 AI').",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Short 2-6 word search query (use English keywords for games/tech/AI, Vietnamese for Vietnam news).",
+                        "description": "Short 2-4 word search query for ONE specific entity or topic.",
                     }
                 },
                 "required": ["query"],
@@ -227,12 +228,12 @@ def build_effective_system_prompt() -> str:
         f"Current date and time: {today_str}.\n"
         "CRITICAL RULES FOR REAL-TIME & POST-CUTOFF FACTS:\n"
         "1. Your static knowledge stops in early 2026, while today is later in 2026 or beyond. "
-        "For ANY question about release dates, game updates, AI models, news, current events, prices, or recent announcements, "
-        "you MUST call `web_search` with a short 2-6 word English query (e.g. 'Silksong Sea of Sorrow release date') BEFORE answering "
-        "(only use Vietnamese keywords for Vietnam-specific local news).\n"
-        "2. Never claim something has not been announced or released without searching first.\n"
+        "For ANY question about AI models, release dates, game updates, news, current events, or benchmarks, "
+        "you MUST call `web_search` BEFORE answering.\n"
+        "2. NEVER merge multiple distinct names into one `web_search` call! Call `web_search` SEPARATELY for each model/topic "
+        "(up to 3 parallel calls) and include context words like 'AI model' (e.g. call `web_search('Opus 5.5 AI')`, `web_search('Fable 5.2 AI')`, `web_search('Astra 6.2 AI')`).\n"
         "3. Summarize directly from the `web_search` results and include clickable markdown source links. "
-        "If `web_search` fails or returns no results, state clearly that live web search could not retrieve current data instead of guessing from old knowledge."
+        "Only state that a model/event has not been released if its individual `web_search` returns SEARCH_EMPTY."
     )
 
 
@@ -277,150 +278,125 @@ def strip_thought_tags(text: str) -> str:
     return text.strip()
 
 
-class _DDGLiteParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.results: list[dict[str, str]] = []
-        self._in_title = False
-        self._in_snippet = False
-        self._title: list[str] = []
-        self._snippet: list[str] = []
-        self._href = ""
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        d = dict(attrs)
-        cls = d.get("class") or ""
-        if tag == "a" and ("result-link" in cls or "result__a" in cls):
-            self._in_title = True
-            self._title = []
-            href = d.get("href") or ""
-            if href.startswith("//"):
-                href = "https:" + href
-            parsed = urlparse(href)
-            if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
-                uddg = parse_qs(parsed.query).get("uddg")
-                if uddg:
-                    href = uddg[0]
-            self._href = href
-        elif "result-snippet" in cls or "result__snippet" in cls:
-            self._in_snippet = True
-            self._snippet = []
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "a" and self._in_title:
-            self._in_title = False
-        elif self._in_snippet and tag in ("td", "div", "span", "a"):
-            self._in_snippet = False
-            t = " ".join("".join(self._title).split())
-            s = " ".join("".join(self._snippet).split())
-            if t and self._href:
-                self.results.append({"title": t, "href": self._href, "body": s})
-            self._title, self._snippet, self._href = [], [], ""
-
-    def handle_data(self, data: str) -> None:
-        if self._in_title:
-            self._title.append(data)
-        elif self._in_snippet:
-            self._snippet.append(data)
-
-
-async def _search_google_news(session: aiohttp.ClientSession, query: str) -> list[str]:
-    lines: list[str] = []
-    encoded = quote_plus(query)
-    feeds = [
-        f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en",
-        f"https://news.google.com/rss/search?q={encoded}&hl=vi&gl=VN&ceid=VN:vi",
-    ]
-    for feed_url in feeds:
-        try:
-            async with session.get(feed_url, headers=BROWSER_HEADERS) as resp:
-                if resp.status != 200:
-                    continue
-                xml_text = await resp.text()
-            root = ET.fromstring(xml_text)
-            for item in root.findall("./channel/item")[:4]:
-                title = (item.findtext("title") or "").strip()
-                link = (item.findtext("link") or "").strip()
-                pub_date = (item.findtext("pubDate") or "").strip()[:16]
-                raw_desc = item.findtext("description") or ""
-                clean_desc = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw_desc)).split())
-                if title and link:
-                    date_str = f" [{pub_date}]" if pub_date else ""
-                    extra = f" — {clean_desc[:180]}" if clean_desc else ""
-                    lines.append(f"- [Google News]{date_str} {title} ({link}){extra}")
-        except Exception:
-            continue
-    return lines[:5]
-
-
-async def _search_ddg_lite(session: aiohttp.ClientSession, query: str) -> list[str]:
+async def _fetch_rss_feed(session: aiohttp.ClientSession, feed_url: str, source_tag: str, limit: int = 3) -> list[str]:
     try:
-        async with session.post(
-            "https://lite.duckduckgo.com/lite/",
-            data={"q": query},
-            headers=BROWSER_HEADERS,
-        ) as resp:
+        async with session.get(feed_url, headers=BROWSER_HEADERS) as resp:
             if resp.status != 200:
                 return []
-            page = await resp.text()
-        parser = _DDGLiteParser()
-        parser.feed(page)
-        return [f"- [Web] {r['title']} ({r['href']}): {r['body']}" for r in parser.results[:3]]
+            xml_text = await resp.text()
+        root = ET.fromstring(xml_text)
+        lines: list[str] = []
+        for item in root.findall("./channel/item")[:limit]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()[:16]
+            raw_desc = item.findtext("description") or ""
+            clean_desc = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", raw_desc)).split())
+            if title and link:
+                date_str = f" [{pub_date}]" if pub_date else ""
+                snippet = f" — {clean_desc[:140]}" if clean_desc and clean_desc != title else ""
+                lines.append(f"- [{source_tag}]{date_str} {title} ({link}){snippet}")
+        return lines
     except Exception:
         return []
 
 
-async def _search_wikipedia(session: aiohttp.ClientSession, query: str) -> list[str]:
-    lines: list[str] = []
-    for lang in ("en", "vi"):
-        try:
-            url = f"https://{lang}.wikipedia.org/w/api.php"
-            params = {
-                "action": "query",
-                "list": "search",
-                "srsearch": query,
-                "format": "json",
-                "utf8": "1",
-                "srlimit": "2",
-            }
-            async with session.get(url, params=params, headers=WIKI_HEADERS) as resp:
-                if resp.status != 200:
-                    continue
-                data = await resp.json()
-            for item in data.get("query", {}).get("search", []):
-                title = item.get("title", "")
-                raw_snip = item.get("snippet", "")
-                clean_snip = html.unescape(re.sub(r"<[^>]+>", "", raw_snip)).strip()
-                wiki_url = f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"
-                lines.append(f"- [Wikipedia] {title} ({wiki_url}): {clean_snip}")
-        except Exception:
-            continue
-    return lines
+async def _fetch_wiki_lang(session: aiohttp.ClientSession, query: str, lang: str) -> list[str]:
+    try:
+        url = f"https://{lang}.wikipedia.org/w/api.php"
+        params = {
+            "action": "query",
+            "list": "search",
+            "srsearch": query,
+            "format": "json",
+            "utf8": "1",
+            "srlimit": "2",
+        }
+        async with session.get(url, params=params, headers=WIKI_HEADERS) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+        lines: list[str] = []
+        for item in data.get("query", {}).get("search", []):
+            title = item.get("title", "")
+            raw_snip = item.get("snippet", "")
+            clean_snip = html.unescape(re.sub(r"<[^>]+>", "", raw_snip)).strip()
+            wiki_url = f"https://{lang}.wikipedia.org/wiki/{title.replace(' ', '_')}"
+            lines.append(f"- [Wikipedia] {title} ({wiki_url}): {clean_snip}")
+        return lines
+    except Exception:
+        return []
+
+
+async def _search_single_topic(session: aiohttp.ClientSession, topic: str) -> list[str]:
+    encoded = quote_plus(topic)
+    gnews_en = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+    gnews_vi = f"https://news.google.com/rss/search?q={encoded}&hl=vi&gl=VN&ceid=VN:vi"
+    bing_en = f"https://www.bing.com/news/search?q={encoded}&format=rss"
+
+    res_g_en, res_b_en, res_g_vi, res_wiki = await asyncio.gather(
+        _fetch_rss_feed(session, gnews_en, "Google News", limit=3),
+        _fetch_rss_feed(session, bing_en, "Bing News", limit=3),
+        _fetch_rss_feed(session, gnews_vi, "Tin tức VN", limit=2),
+        _fetch_wiki_lang(session, topic, "en"),
+    )
+    return res_g_en[:2] + res_b_en[:2] + res_g_vi[:1] + res_wiki[:1]
 
 
 async def web_search(query: str) -> str:
-    """Search Google News, DuckDuckGo, and Wikipedia using short keywords (2-6 words)."""
-    print(f"[SEARCH] Query: {query}")
-    timeout = aiohttp.ClientTimeout(total=6.5)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        news_res, ddg_res, wiki_res = await asyncio.gather(
-            _search_google_news(session, query),
-            _search_ddg_lite(session, query),
-            _search_wikipedia(session, query),
-        )
+    """Search Google News, Bing News, and Wikipedia using short keywords."""
+    clean_q = " ".join(query.split())[:100]
+    cache_key = clean_q.lower()
+    now = time.time()
 
-    combined = news_res[:4] + ddg_res[:2] + wiki_res[:2]
-    print(f"[SEARCH] Found {len(combined)} results (News={len(news_res)}, DDG={len(ddg_res)}, Wiki={len(wiki_res)})")
+    if cache_key in search_cache:
+        expires_at, cached_result = search_cache[cache_key]
+        if expires_at > now:
+            search_cache.move_to_end(cache_key)
+            print(f"[SEARCH CACHE HIT] {clean_q}")
+            return cached_result
+        search_cache.pop(cache_key, None)
+
+    # Tự tách nếu model lỡ gộp nhiều chủ đề qua dấu phẩy / 'hay' / 'vs' / 'và'
+    sub_queries = [
+        p.strip()
+        for p in re.split(r",|;|\bhay\b|\bvs\.?\b|\bvà\b|\bor\b", clean_q, flags=re.I)
+        if len(p.strip()) >= 2
+    ][:3]
+    if not sub_queries:
+        sub_queries = [clean_q]
+
+    print(f"[SEARCH] Queries: {sub_queries}")
+    timeout = aiohttp.ClientTimeout(total=3.5)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        batches = await asyncio.gather(*(_search_single_topic(session, sq) for sq in sub_queries))
+
+    combined: list[str] = []
+    seen_titles: set[str] = set()
+    for batch in batches:
+        for line in batch:
+            sig = line[:70].lower()
+            if sig not in seen_titles:
+                seen_titles.add(sig)
+                combined.append(line)
+
+    print(f"[SEARCH] Found {len(combined)} results")
     if not combined:
-        return "SEARCH_EMPTY: Không lấy được kết quả từ công cụ tìm kiếm trực tuyến. Hãy báo rõ cho người dùng biết không truy xuất được dữ liệu mới, tuyệt đối không đoán từ dữ liệu cũ."
-    return "\n".join(combined[:6])
+        result = "SEARCH_EMPTY: Không tìm thấy tin tức hay bài viết nào khớp với từ khóa này."
+    else:
+        result = "\n".join(combined[:8])
+
+    search_cache[cache_key] = (now + 600.0, result)
+    if len(search_cache) > 50:
+        search_cache.popitem(last=False)
+    return result
 
 
 async def read_webpage(url: str) -> str:
     """Chỉ dùng khi người dùng gửi trực tiếp một đường dẫn URL cụ thể để đọc nội dung."""
     if not url.startswith(("http://", "https://")):
         return "URL không hợp lệ."
-    timeout = aiohttp.ClientTimeout(total=5.0)
+    timeout = aiohttp.ClientTimeout(total=4.5)
     try:
         async with aiohttp.ClientSession(timeout=timeout, headers=BROWSER_HEADERS) as session:
             async with session.get(f"https://r.jina.ai/{url}") as resp:
@@ -470,8 +446,7 @@ def classify_fallback_error(err: Exception) -> str | None:
 
 def register_cooldown(model_name: str, reason: str) -> None:
     dur = seconds_until_pacific_midnight() if reason == "daily" else 65.0
-    until = time.time() + dur
-    cooldown_until[model_name] = until
+    cooldown_until[model_name] = time.time() + dur
     if get_provider(model_name) == "openrouter" and reason in ("rpm", "daily"):
         for m in OPENROUTER_TIERS:
             cooldown_until[m] = max(cooldown_until.get(m, 0.0), time.time() + (300.0 if reason == "daily" else 45.0))
@@ -493,7 +468,7 @@ def build_gen_config(use_tools: bool = True) -> types.GenerateContentConfig:
     if use_tools:
         kwargs["tools"] = [web_search, read_webpage]
         kwargs["automatic_function_calling"] = types.AutomaticFunctionCallingConfig(
-            maximum_remote_calls=2
+            maximum_remote_calls=3
         )
     else:
         kwargs["tools"] = []
@@ -553,7 +528,7 @@ async def ask_gemini(
     contents: list[types.Part | str] = [prompt, *media_parts]
     resp = await asyncio.wait_for(
         chat.send_message(contents),
-        timeout=max(2.5, deadline - time.monotonic()),
+        timeout=max(3.0, deadline - time.monotonic()),
     )
     reply = strip_thought_tags(resp.text or "")
 
@@ -569,6 +544,28 @@ async def ask_gemini(
             )
             reply = strip_thought_tags(resp2.text or "")
     return reply
+
+
+async def _run_single_tool_call(tc: dict, fallback_query: str) -> dict:
+    fn = tc.get("function") or {}
+    fn_name = fn.get("name", "")
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except Exception:
+        args = {}
+
+    if fn_name == "web_search":
+        tool_out = await web_search(str(args.get("query", fallback_query)))
+    elif fn_name == "read_webpage":
+        tool_out = await read_webpage(str(args.get("url", "")))
+    else:
+        tool_out = "Công cụ không khả dụng."
+
+    return {
+        "role": "tool",
+        "tool_call_id": tc.get("id", "call_1"),
+        "content": tool_out,
+    }
 
 
 async def ask_openai_compat(
@@ -633,7 +630,7 @@ async def ask_openai_compat(
                 return json.loads(body_text)
 
     use_tools = True
-    for round_idx in range(3):
+    for round_idx in range(2):
         rem = deadline - time.monotonic()
         if rem <= 2.5:
             break
@@ -644,7 +641,7 @@ async def ask_openai_compat(
         }
         if is_persona_active:
             payload["temperature"] = 1.15
-        if use_tools and round_idx < 2:
+        if use_tools and round_idx == 0:
             payload["tools"] = OPENAI_TOOLS_SCHEMA
 
         try:
@@ -664,30 +661,12 @@ async def ask_openai_compat(
         msg = choices[0].get("message") or {}
         tool_calls = msg.get("tool_calls") or []
 
-        if tool_calls and round_idx < 2:
+        if tool_calls and round_idx == 0:
             messages.append(msg)
-            for tc in tool_calls[:2]:
-                fn = tc.get("function") or {}
-                fn_name = fn.get("name", "")
-                try:
-                    args = json.loads(fn.get("arguments") or "{}")
-                except Exception:
-                    args = {}
-
-                if fn_name == "web_search":
-                    tool_out = await web_search(str(args.get("query", prompt)))
-                elif fn_name == "read_webpage":
-                    tool_out = await read_webpage(str(args.get("url", "")))
-                else:
-                    tool_out = "Công cụ không khả dụng."
-
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", "call_1"),
-                        "content": tool_out,
-                    }
-                )
+            tool_results = await asyncio.gather(
+                *(_run_single_tool_call(tc, prompt) for tc in tool_calls[:3])
+            )
+            messages.extend(tool_results)
             continue
 
         return strip_thought_tags(msg.get("content") or "")
@@ -909,9 +888,9 @@ async def on_message(message: discord.Message):
 
             for idx, model_name in enumerate(candidates):
                 rem = deadline - time.monotonic()
-                if rem <= 2.0:
+                if rem <= 2.5:
                     break
-                step_deadline = time.monotonic() + (min(11.0, rem) if idx < len(candidates) - 1 else rem)
+                step_deadline = time.monotonic() + (min(STEP_TIMEOUT_SEC, rem) if idx < len(candidates) - 1 else rem)
 
                 try:
                     if get_provider(model_name) == "gemini":
@@ -922,6 +901,7 @@ async def on_message(message: discord.Message):
                     if reply_text:
                         break
                 except asyncio.TimeoutError:
+                    print(f"[MODEL TIMEOUT] {model_name}")
                     register_cooldown(model_name, "overload")
                     continue
                 except Exception as err:
