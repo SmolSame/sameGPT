@@ -23,6 +23,7 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
@@ -41,34 +42,54 @@ if not DISCORD_TOKEN or not GEMINI_API_KEY:
 
 ai_client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options=types.HttpOptions(timeout=10_000),
+    http_options=types.HttpOptions(timeout=12_000),
 )
 
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_SESSIONS = 30
-MAX_HISTORY_TURNS = 16
-HARD_TIMEOUT_SEC = 24.0
+MAX_HISTORY_TURNS = 10
+MAX_HISTORY_ITEM_CHARS = 1800
+HARD_TIMEOUT_SEC = 32.0
 
 GEMINI_TIERS = [
     "gemini-3.5-flash-lite",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 ]
 
+GROQ_TIERS = (
+    [
+        "groq:openai/gpt-oss-120b",
+        "groq:qwen/qwen3.8-27b",
+        "groq:llama-3.3-70b-versatile",
+    ]
+    if GROQ_API_KEY
+    else []
+)
+
 OPENROUTER_TIERS = (
     [
-        "google/gemma-4-31b-it:free",
-        "nvidia/nemotron-3.5-super-vl:free",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
         "openrouter/free",
     ]
     if OPENROUTER_API_KEY
     else []
 )
 
-MODEL_TIERS = GEMINI_TIERS + OPENROUTER_TIERS
+# Đan xen 3 bể hạn mức độc lập: Gemini/Gemma 4 -> Groq -> OpenRouter
+MODEL_TIERS: list[str] = []
+for idx in range(max(len(GEMINI_TIERS), len(GROQ_TIERS), len(OPENROUTER_TIERS))):
+    if idx < len(GEMINI_TIERS):
+        MODEL_TIERS.append(GEMINI_TIERS[idx])
+    if idx < len(GROQ_TIERS):
+        MODEL_TIERS.append(GROQ_TIERS[idx])
+    if idx < len(OPENROUTER_TIERS):
+        MODEL_TIERS.append(OPENROUTER_TIERS[idx])
 
 MODEL_ALIASES = {
-    # Gemini
+    # Gemini & Gemma 4 (dùng chung GEMINI_API_KEY)
     "lite": "gemini-3.5-flash-lite",
     "3.5": "gemini-3.5-flash-lite",
     "3.1": "gemini-3.1-flash-lite",
@@ -76,14 +97,39 @@ MODEL_ALIASES = {
     "3.8": "gemini-3.8-flash",
     "hydrogen": "gemini-4-hydrogen",
     "4": "gemini-4-hydrogen",
+    "gemma": "gemma-4-31b-it",
+    "gemma31": "gemma-4-31b-it",
+    "gemma26": "gemma-4-26b-a4b-it",
+    # Groq Free Tier
+    "gpt120": "groq:openai/gpt-oss-120b",
+    "gpt20": "groq:openai/gpt-oss-20b",
+    "qwen": "groq:qwen/qwen3.8-27b",
+    "llama": "groq:llama-3.3-70b-versatile",
     # OpenRouter Free Models
     "or": "openrouter/free",
     "openrouter": "openrouter/free",
     "nemotron": "nvidia/nemotron-3.5-super-vl:free",
     "ultra": "nvidia/nemotron-3-ultra-550b-a55b:free",
-    "gemma": "google/gemma-4-31b-it:free",
+    "lightning": "nvidia/nemotron-3.5-lightning:free",
+    "nano": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
     "muse": "meta/muse-ember-1.1:free",
     "particle": "particle-ai/particle-1:free",
+}
+
+VISION_MODELS = {
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "meta/muse-ember-1.1:free",
+    "particle-ai/particle-1:free",
+    "openrouter/free",
 }
 
 TEXT_EXTENSIONS = {
@@ -115,7 +161,7 @@ WIKI_HEADERS = {
     "User-Agent": "DiscordQABot/1.0 (Personal Discord Assistant)",
 }
 
-OPENROUTER_TOOLS_SCHEMA = [
+OPENAI_TOOLS_SCHEMA = [
     {
         "type": "function",
         "function": {
@@ -153,8 +199,16 @@ OPENROUTER_TOOLS_SCHEMA = [
 ]
 
 
-def is_openrouter_model(model_name: str) -> bool:
-    return "/" in model_name
+def get_provider(model_name: str) -> str:
+    if model_name.startswith("groq:"):
+        return "groq"
+    if "/" in model_name:
+        return "openrouter"
+    return "gemini"
+
+
+def display_model_name(model_name: str) -> str:
+    return model_name.replace("groq:", "groq/")
 
 
 def get_vn_now() -> datetime:
@@ -213,6 +267,12 @@ def clean_discord_math(text: str) -> str:
     for idx in range(0, len(segments), 2):
         segments[idx] = _replace_math_segment(segments[idx])
     return "".join(segments)
+
+
+def strip_thought_tags(text: str) -> str:
+    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.I)
+    text = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", text, flags=re.I)
+    return text.strip()
 
 
 class _DDGLiteParser(HTMLParser):
@@ -369,24 +429,29 @@ def seconds_until_pacific_midnight() -> float:
 def classify_fallback_error(err: Exception) -> str | None:
     s = str(err).lower()
     code = getattr(err, "code", None)
-    if code in (402, 429) or any(k in s for k in ("429", "resource_exhausted", "rate limit", "quota")):
-        return "daily" if any(k in s for k in ("perday", "per_day", "per day", "daily")) else "rpm"
+    if code in (402, 429) or any(k in s for k in ("429", "resource_exhausted", "rate limit", "quota", "tokens per minute")):
+        return "daily" if any(k in s for k in ("perday", "per_day", "per day", "daily", "tokens per day")) else "rpm"
     if code in (500, 502, 503, 504) or any(k in s for k in ("503", "502", "504", "high demand", "unavailable", "overloaded")):
         return "overload"
     return None
 
 
 def register_cooldown(model_name: str, reason: str) -> None:
-    if reason == "daily":
-        cooldown_until[model_name] = time.time() + seconds_until_pacific_midnight()
-    else:
-        cooldown_until[model_name] = time.time() + 65.0
+    dur = seconds_until_pacific_midnight() if reason == "daily" else 65.0
+    until = time.time() + dur
+    cooldown_until[model_name] = until
+    if get_provider(model_name) == "openrouter" and reason in ("rpm", "daily"):
+        for m in OPENROUTER_TIERS:
+            cooldown_until[m] = max(cooldown_until.get(m, 0.0), time.time() + (300.0 if reason == "daily" else 45.0))
 
 
-def get_candidate_models() -> list[str]:
+def get_candidate_models(has_media: bool = False) -> list[str]:
     now = time.time()
     tiers = MODEL_TIERS if auto_tier_mode else [pinned_model]
-    return [m for m in tiers if cooldown_until.get(m, 0.0) <= now]
+    ready = [m for m in tiers if cooldown_until.get(m, 0.0) <= now]
+    if auto_tier_mode and has_media:
+        ready.sort(key=lambda m: 0 if m in VISION_MODELS else 1)
+    return ready
 
 
 def build_gen_config(use_tools: bool = True) -> types.GenerateContentConfig:
@@ -428,8 +493,8 @@ def get_channel_history(channel_id: int) -> list[dict[str, str]]:
 
 def append_channel_history(channel_id: int, user_text: str, assistant_text: str) -> None:
     hist = get_channel_history(channel_id)
-    hist.append({"role": "user", "content": user_text})
-    hist.append({"role": "assistant", "content": assistant_text})
+    hist.append({"role": "user", "content": user_text[:MAX_HISTORY_ITEM_CHARS]})
+    hist.append({"role": "assistant", "content": assistant_text[:MAX_HISTORY_ITEM_CHARS]})
     if len(hist) > MAX_HISTORY_TURNS:
         del hist[:-MAX_HISTORY_TURNS]
 
@@ -456,13 +521,13 @@ async def ask_gemini(
     contents: list[types.Part | str] = [prompt, *media_parts]
     resp = await asyncio.wait_for(
         chat.send_message(contents),
-        timeout=max(2.0, deadline - time.monotonic()),
+        timeout=max(2.5, deadline - time.monotonic()),
     )
-    reply = (resp.text or "").strip()
+    reply = strip_thought_tags(resp.text or "")
 
     if not reply:
         rem = deadline - time.monotonic()
-        if rem > 2.0:
+        if rem > 2.5:
             resp2 = await asyncio.wait_for(
                 chat.send_message(
                     "Tổng hợp thông tin vừa tìm được thành câu trả lời ngắn gọn bằng văn bản.",
@@ -470,55 +535,67 @@ async def ask_gemini(
                 ),
                 timeout=rem,
             )
-            reply = (resp2.text or "").strip()
+            reply = strip_thought_tags(resp2.text or "")
     return reply
 
 
-async def ask_openrouter(
+async def ask_openai_compat(
     model_name: str,
     history: list[dict[str, str]],
     prompt: str,
     raw_media: list[tuple[bytes, str]],
     deadline: float,
 ) -> str:
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("Chưa cấu hình OPENROUTER_API_KEY trong file .env.")
+    provider = get_provider(model_name)
+    if provider == "groq":
+        if not GROQ_API_KEY:
+            raise RuntimeError("Chưa cấu hình GROQ_API_KEY trong file .env.")
+        endpoint = "https://api.groq.com/openai/v1/chat/completions"
+        api_model = model_name.removeprefix("groq:")
+        headers = {
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json",
+        }
+    else:
+        if not OPENROUTER_API_KEY:
+            raise RuntimeError("Chưa cấu hình OPENROUTER_API_KEY trong file .env.")
+        endpoint = "https://openrouter.ai/api/v1/chat/completions"
+        api_model = model_name
+        headers = {
+            "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/SmolSame/sameGPT",
+            "X-Title": "sameGPT Discord Bot",
+        }
 
     messages: list[dict] = [{"role": "system", "content": build_effective_system_prompt()}]
     messages.extend(history)
 
-    image_items = [
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
-        }
-        for data, mime in raw_media
-        if mime.startswith("image/")
-    ]
+    image_items = (
+        [
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+            }
+            for data, mime in raw_media
+            if mime.startswith("image/")
+        ]
+        if model_name in VISION_MODELS
+        else []
+    )
 
     if image_items:
         messages.append({"role": "user", "content": [{"type": "text", "text": prompt}, *image_items]})
     else:
         messages.append({"role": "user", "content": prompt})
 
-    headers = {
-        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/SmolSame/sameGPT",
-        "X-Title": "sameGPT Discord Bot",
-    }
-
-    async def _post_or(payload: dict, timeout_sec: float) -> dict:
+    async def _post_chat(payload: dict, timeout_sec: float) -> dict:
         timeout = aiohttp.ClientTimeout(total=max(3.0, timeout_sec))
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers=headers,
-                json=payload,
-            ) as resp:
+            async with session.post(endpoint, headers=headers, json=payload) as resp:
                 body_text = await resp.text()
                 if resp.status != 200:
-                    err = RuntimeError(f"OpenRouter HTTP {resp.status}: {body_text[:250]}")
+                    err = RuntimeError(f"{provider.upper()} HTTP {resp.status}: {body_text[:250]}")
                     setattr(err, "code", resp.status)
                     raise err
                 return json.loads(body_text)
@@ -526,20 +603,20 @@ async def ask_openrouter(
     use_tools = True
     for round_idx in range(3):
         rem = deadline - time.monotonic()
-        if rem <= 2.0:
+        if rem <= 2.5:
             break
 
         payload: dict = {
-            "model": model_name,
+            "model": api_model,
             "messages": messages,
         }
         if is_persona_active:
             payload["temperature"] = 1.15
         if use_tools and round_idx < 2:
-            payload["tools"] = OPENROUTER_TOOLS_SCHEMA
+            payload["tools"] = OPENAI_TOOLS_SCHEMA
 
         try:
-            data = await _post_or(payload, rem)
+            data = await _post_chat(payload, rem)
         except Exception as e:
             if getattr(e, "code", None) in (400, 404) and (use_tools or image_items):
                 use_tools = False
@@ -581,9 +658,7 @@ async def ask_openrouter(
                 )
             continue
 
-        content = msg.get("content") or ""
-        content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.I).strip()
-        return content
+        return strip_thought_tags(msg.get("content") or "")
 
     return ""
 
@@ -645,21 +720,26 @@ def is_owner(user_id: int) -> bool:
 
 @bot.event
 async def on_ready():
-    or_status = "Enabled" if OPENROUTER_API_KEY else "Disabled"
-    print(f"[ONLINE] {bot.user} (ID: {bot.user.id}) | OpenRouter: {or_status} | Tiers: {len(MODEL_TIERS)}")
+    print(
+        f"[ONLINE] {bot.user} (ID: {bot.user.id}) | "
+        f"Groq: {'ON' if GROQ_API_KEY else 'OFF'} | "
+        f"OpenRouter: {'ON' if OPENROUTER_API_KEY else 'OFF'} | "
+        f"Tiers: {len(MODEL_TIERS)}"
+    )
 
 
 @bot.command(name="help")
 async def help_command(ctx: commands.Context):
-    active = get_candidate_models()[0] if get_candidate_models() else MODEL_TIERS[0]
-    mode = f"Tự động (`{active}`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
+    ready = get_candidate_models()
+    active = display_model_name(ready[0] if ready else MODEL_TIERS[0])
+    mode = f"Tự động (`{active}`)" if auto_tier_mode else f"Ghim cứng (`{display_model_name(pinned_model)}`)"
     await ctx.reply(
         f"### 🤖 Hướng dẫn sử dụng {bot.user.display_name}\n"
         f"**Model:** {mode} | **Nhập vai:** `{current_persona_name}`\n\n"
         "• **Hỏi đáp & Đọc tệp:** Nhắn DM trực tiếp hoặc tag `@Bot` kèm câu hỏi, ảnh, PDF, file code hoặc link web.\n"
         "• `!person <tên>` — Nhập vai nhân vật (`!person reset` để về mặc định).\n"
         "• `!reset` — Xóa trí nhớ hội thoại của kênh/DM hiện tại.\n"
-        "• `!model` — Xem trạng thái xoay vòng model & danh sách lệnh tắt Gemini / OpenRouter."
+        "• `!model` — Xem trạng thái xoay vòng & danh sách lệnh tắt Gemini / Gemma 4 / Groq / OpenRouter."
     )
 
 
@@ -672,17 +752,26 @@ async def model_command(ctx: commands.Context, *, choice: str = ""):
         lines = []
         for i, m in enumerate(MODEL_TIERS, 1):
             rem = cooldown_until.get(m, 0.0) - now
-            lines.append(f"  {i}. `{m}` — {'🟢 Sẵn sàng' if rem <= 0 else f'⏳ Chờ {format_duration(rem)}'}")
-        desc = "Tự động xoay vòng (`auto`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
+            lines.append(
+                f"  {i}. `{display_model_name(m)}` — {'🟢 Sẵn sàng' if rem <= 0 else f'⏳ Chờ {format_duration(rem)}'}"
+            )
+        desc = "Tự động xoay vòng (`auto`)" if auto_tier_mode else f"Ghim cứng (`{display_model_name(pinned_model)}`)"
+        groq_note = (
+            "• **Groq:** `!model gpt120` | `qwen` | `llama` | `gpt20`"
+            if GROQ_API_KEY
+            else "• *(Chưa nạp `GROQ_API_KEY` trong `.env`)*"
+        )
         or_note = (
-            "• **OpenRouter:** `!model or` | `nemotron` | `ultra` | `gemma` | `muse` | `particle`"
+            "• **OpenRouter:** `!model or` | `ultra` | `nemotron` | `lightning` | `nano` | `muse` | `particle`"
             if OPENROUTER_API_KEY
             else "• *(Chưa nạp `OPENROUTER_API_KEY` trong `.env`)*"
         )
         await ctx.reply(
             f"**Chế độ:** {desc}\n"
             + "\n".join(lines)
-            + "\n\n• **Gemini:** `!model auto` | `lite` | `flash` | `hydrogen`\n"
+            + "\n\n• **Gemini & Gemma 4:** `!model auto` | `lite` | `gemma` | `gemma26` | `flash` | `hydrogen`\n"
+            + groq_note
+            + "\n"
             + or_note
         )
         return
@@ -694,18 +783,24 @@ async def model_command(ctx: commands.Context, *, choice: str = ""):
     if val.lower() == "auto":
         auto_tier_mode = True
         cooldown_until.clear()
-        await ctx.reply("✅ Đã bật chế độ **Tự động xoay vòng** (Gemini + OpenRouter).")
+        await ctx.reply("✅ Đã bật chế độ **Tự động xoay vòng**.")
         return
 
-    resolved = MODEL_ALIASES.get(val.lower(), val)
-    if is_openrouter_model(resolved) and not OPENROUTER_API_KEY:
-        await ctx.reply("⚠️ Bạn chưa thêm `OPENROUTER_API_KEY` vào file `.env` nên chưa dùng được model OpenRouter.")
+    normalized = val.replace("groq/", "groq:", 1) if val.lower().startswith("groq/") else val
+    resolved = MODEL_ALIASES.get(normalized.lower(), normalized)
+    provider = get_provider(resolved)
+
+    if provider == "groq" and not GROQ_API_KEY:
+        await ctx.reply("⚠️ Bạn chưa thêm `GROQ_API_KEY` vào file `.env`.")
+        return
+    if provider == "openrouter" and not OPENROUTER_API_KEY:
+        await ctx.reply("⚠️ Bạn chưa thêm `OPENROUTER_API_KEY` vào file `.env`.")
         return
 
     auto_tier_mode = False
     pinned_model = resolved
     cooldown_until.pop(resolved, None)
-    await ctx.reply(f"✅ Đã chuyển sang model **`{pinned_model}`**.")
+    await ctx.reply(f"✅ Đã chuyển sang model **`{display_model_name(pinned_model)}`**.")
 
 
 @bot.command(name="reset")
@@ -768,7 +863,7 @@ async def on_message(message: discord.Message):
             if blocks:
                 prompt += "\n" + "\n".join(blocks)
 
-            candidates = get_candidate_models()
+            candidates = get_candidate_models(has_media=bool(raw_media))
             if not candidates:
                 now = time.time()
                 tiers = MODEL_TIERS if auto_tier_mode else [pinned_model]
@@ -782,15 +877,15 @@ async def on_message(message: discord.Message):
 
             for idx, model_name in enumerate(candidates):
                 rem = deadline - time.monotonic()
-                if rem <= 1.5:
+                if rem <= 2.0:
                     break
-                step_deadline = time.monotonic() + (min(6.5, rem) if idx < len(candidates) - 1 else rem)
+                step_deadline = time.monotonic() + (min(11.0, rem) if idx < len(candidates) - 1 else rem)
 
                 try:
-                    if is_openrouter_model(model_name):
-                        reply_text = await ask_openrouter(model_name, history, prompt, raw_media, step_deadline)
-                    else:
+                    if get_provider(model_name) == "gemini":
                         reply_text = await ask_gemini(model_name, history, prompt, parts, step_deadline)
+                    else:
+                        reply_text = await ask_openai_compat(model_name, history, prompt, raw_media, step_deadline)
 
                     if reply_text:
                         break
@@ -828,4 +923,4 @@ async def on_message(message: discord.Message):
 
 
 if __name__ == "__main__":
-    bot.run(DISCORD_TOKEN)
+    bot.run(DISCORD_TOKEN)a
