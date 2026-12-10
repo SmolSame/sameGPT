@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import html
+import json
 import os
 import re
 import time
@@ -21,6 +23,7 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OWNER_ID_RAW = os.getenv("OWNER_ID", "").strip()
 OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
 
@@ -43,15 +46,29 @@ ai_client = genai.Client(
 
 MAX_FILE_BYTES = 15 * 1024 * 1024
 MAX_SESSIONS = 30
-HARD_TIMEOUT_SEC = 18.0
+MAX_HISTORY_TURNS = 16
+HARD_TIMEOUT_SEC = 24.0
 
-MODEL_TIERS = [
+GEMINI_TIERS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-3.8-flash",
 ]
 
+OPENROUTER_TIERS = (
+    [
+        "google/gemma-4-31b-it:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "openrouter/free",
+    ]
+    if OPENROUTER_API_KEY
+    else []
+)
+
+MODEL_TIERS = GEMINI_TIERS + OPENROUTER_TIERS
+
 MODEL_ALIASES = {
+    # Gemini
     "lite": "gemini-3.5-flash-lite",
     "3.5": "gemini-3.5-flash-lite",
     "3.1": "gemini-3.1-flash-lite",
@@ -59,6 +76,14 @@ MODEL_ALIASES = {
     "3.8": "gemini-3.8-flash",
     "hydrogen": "gemini-4-hydrogen",
     "4": "gemini-4-hydrogen",
+    # OpenRouter Free Models
+    "or": "openrouter/free",
+    "openrouter": "openrouter/free",
+    "nemotron": "nvidia/nemotron-3.5-super-vl:free",
+    "ultra": "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "gemma": "google/gemma-4-31b-it:free",
+    "muse": "meta/muse-ember-1.1:free",
+    "particle": "particle-ai/particle-1:free",
 }
 
 TEXT_EXTENSIONS = {
@@ -80,7 +105,7 @@ cooldown_until: dict[str, float] = {}
 is_persona_active = False
 current_persona_name = "Mặc định (Trợ lý Q&A)"
 current_custom_prompt = CUSTOM_BASE_PROMPT
-chat_sessions: OrderedDict[int, tuple[str, str, genai.chats.AsyncChat]] = OrderedDict()
+channel_histories: OrderedDict[int, list[dict[str, str]]] = OrderedDict()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
@@ -89,6 +114,47 @@ BROWSER_HEADERS = {
 WIKI_HEADERS = {
     "User-Agent": "DiscordQABot/1.0 (Personal Discord Assistant)",
 }
+
+OPENROUTER_TOOLS_SCHEMA = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the internet and Wikipedia for up-to-date facts, release dates, news, prices, or events.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Concise search query (use English for international games/tech, Vietnamese for local news).",
+                    }
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_webpage",
+            "description": "Read text content from a specific public URL provided by the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Full http:// or https:// URL.",
+                    }
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+def is_openrouter_model(model_name: str) -> bool:
+    return "/" in model_name
 
 
 def get_vn_now() -> datetime:
@@ -105,7 +171,7 @@ def build_effective_system_prompt() -> str:
         f"{current_custom_prompt}\n\n"
         f"Current date and time: {today_str}.\n"
         "CRITICAL RULES FOR REAL-TIME & POST-CUTOFF FACTS:\n"
-        "1. Your static knowledge stops in March 2026, while today is later in 2026 or beyond. "
+        "1. Your static knowledge stops in early 2026, while today is later in 2026 or beyond. "
         "For ANY question about release dates, game updates, news, current events, prices, or recent announcements, "
         "you MUST call `web_search` (using concise English keywords for international games/tech, or Vietnamese keywords for local news) BEFORE answering.\n"
         "2. Never claim something has not been announced or released without searching first.\n"
@@ -120,34 +186,14 @@ def _replace_math_segment(text: str) -> str:
         expr = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", expr)
         expr = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", expr)
         replacements = {
-            r"\times": "×",
-            r"\cdot": "·",
-            r"\div": "÷",
-            r"\pm": "±",
-            r"\leq": "≤",
-            r"\le": "≤",
-            r"\geq": "≥",
-            r"\ge": "≥",
-            r"\neq": "≠",
-            r"\approx": "≈",
-            r"\infty": "∞",
-            r"\rightarrow": "→",
-            r"\to": "→",
-            r"\leftarrow": "←",
-            r"\alpha": "α",
-            r"\beta": "β",
-            r"\theta": "θ",
-            r"\omega": "ω",
-            r"\Omega": "Ω",
-            r"\Theta": "Θ",
-            r"\pi": "π",
-            r"\sum": "∑",
-            r"\in": "∈",
-            r"\notin": "∉",
-            r"\subset": "⊂",
-            r"\cup": "∪",
-            r"\cap": "∩",
-            r"\emptyset": "∅",
+            r"\times": "×", r"\cdot": "·", r"\div": "÷", r"\pm": "±",
+            r"\leq": "≤", r"\le": "≤", r"\geq": "≥", r"\ge": "≥",
+            r"\neq": "≠", r"\approx": "≈", r"\infty": "∞",
+            r"\rightarrow": "→", r"\to": "→", r"\leftarrow": "←",
+            r"\alpha": "α", r"\beta": "β", r"\theta": "θ",
+            r"\omega": "ω", r"\Omega": "Ω", r"\Theta": "Θ", r"\pi": "π",
+            r"\sum": "∑", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂",
+            r"\cup": "∪", r"\cap": "∩", r"\emptyset": "∅",
         }
         for k, v in replacements.items():
             expr = expr.replace(k, v)
@@ -163,7 +209,6 @@ def _replace_math_segment(text: str) -> str:
 
 
 def clean_discord_math(text: str) -> str:
-    """Chuyển đổi LaTeX sang Unicode thuần bên ngoài các khối code."""
     segments = re.split(r"(```[\s\S]*?```|`[^`\n]+`)", text)
     for idx in range(0, len(segments), 2):
         segments[idx] = _replace_math_segment(segments[idx])
@@ -229,10 +274,7 @@ async def _search_ddg_lite(session: aiohttp.ClientSession, query: str) -> list[s
             page = await resp.text()
         parser = _DDGLiteParser()
         parser.feed(page)
-        return [
-            f"- [Web] {r['title']} ({r['href']}): {r['body']}"
-            for r in parser.results[:4]
-        ]
+        return [f"- [Web] {r['title']} ({r['href']}): {r['body']}" for r in parser.results[:4]]
     except Exception:
         return []
 
@@ -266,11 +308,7 @@ async def _search_wikipedia(session: aiohttp.ClientSession, query: str) -> list[
 
 
 async def web_search(query: str) -> str:
-    """Tìm kiếm thông tin mới nhất trên internet và Wikipedia.
-
-    Args:
-        query: Từ khóa tìm kiếm ngắn gọn (ưu tiên tiếng Anh cho game/công nghệ quốc tế).
-    """
+    """Tìm kiếm thông tin mới nhất trên internet và Wikipedia."""
     print(f"[SEARCH] Query: {query}")
     timeout = aiohttp.ClientTimeout(total=4.0)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -331,9 +369,9 @@ def seconds_until_pacific_midnight() -> float:
 def classify_fallback_error(err: Exception) -> str | None:
     s = str(err).lower()
     code = getattr(err, "code", None)
-    if code == 429 or "429" in s or "resource_exhausted" in s:
+    if code in (402, 429) or any(k in s for k in ("429", "resource_exhausted", "rate limit", "quota")):
         return "daily" if any(k in s for k in ("perday", "per_day", "per day", "daily")) else "rpm"
-    if code in (500, 502, 503, 504) or any(k in s for k in ("503", "high demand", "unavailable", "overloaded")):
+    if code in (500, 502, 503, 504) or any(k in s for k in ("503", "502", "504", "high demand", "unavailable", "overloaded")):
         return "overload"
     return None
 
@@ -351,7 +389,7 @@ def get_candidate_models() -> list[str]:
     return [m for m in tiers if cooldown_until.get(m, 0.0) <= now]
 
 
-def build_gen_config(target_model: str, use_tools: bool = True) -> types.GenerateContentConfig:
+def build_gen_config(use_tools: bool = True) -> types.GenerateContentConfig:
     kwargs: dict = {"system_instruction": build_effective_system_prompt()}
     if is_persona_active:
         kwargs["temperature"] = 1.15
@@ -369,8 +407,7 @@ def build_persona_prompt(target: str) -> str:
     return (
         f"You are now FULLY embodying and roleplaying as: {target}.\n"
         "ROLEPLAY, PRONOUNS & SPEECH STYLE RULES (HIGHEST PRIORITY):\n"
-        "1. Choose expressive, natural Vietnamese first-person and second-person pronouns (xưng hô) that fit this character or mashup "
-        "(for example: ta/ngươi, bổn tọa, anh/em, tôi/các cậu, or an entertaining blend when the prompt mixes two tropes like a politician + anime girl).\n"
+        "1. Choose expressive, natural Vietnamese first-person and second-person pronouns (xưng hô) that fit this character or mashup.\n"
         "2. Infuse EVERY paragraph with the character's distinct mannerisms, catchphrases, emotional interjections, humor, and vivid analogies. "
         "NEVER slip into a dry textbook, academic outline, or generic polite AI tone.\n"
         "3. Avoid robotic lead-ins like 'Lý do đơn giản thế này:' or 'Tóm lại là:'. Explain technical concepts naturally as if the character is actually talking to the user.\n"
@@ -379,29 +416,176 @@ def build_persona_prompt(target: str) -> str:
     )
 
 
-def get_or_create_chat(channel_id: int, target_model: str, force_new: bool = False) -> genai.chats.AsyncChat:
-    today_key = get_vn_now().strftime("%Y-%m-%d")
-    history: list[types.Content] = []
+def get_channel_history(channel_id: int) -> list[dict[str, str]]:
+    if channel_id in channel_histories:
+        channel_histories.move_to_end(channel_id)
+        return channel_histories[channel_id]
+    channel_histories[channel_id] = []
+    if len(channel_histories) > MAX_SESSIONS:
+        channel_histories.popitem(last=False)
+    return channel_histories[channel_id]
 
-    if channel_id in chat_sessions:
-        sess_date, session_model, existing = chat_sessions[channel_id]
-        if sess_date == today_key and session_model == target_model and not force_new:
-            chat_sessions.move_to_end(channel_id)
-            return existing
-        try:
-            history = list(existing.get_history())
-        except Exception:
-            history = []
 
-    new_chat = ai_client.aio.chats.create(
-        model=target_model,
-        history=history or None,
-        config=build_gen_config(target_model, use_tools=True),
+def append_channel_history(channel_id: int, user_text: str, assistant_text: str) -> None:
+    hist = get_channel_history(channel_id)
+    hist.append({"role": "user", "content": user_text})
+    hist.append({"role": "assistant", "content": assistant_text})
+    if len(hist) > MAX_HISTORY_TURNS:
+        del hist[:-MAX_HISTORY_TURNS]
+
+
+async def ask_gemini(
+    model_name: str,
+    history: list[dict[str, str]],
+    prompt: str,
+    media_parts: list[types.Part],
+    deadline: float,
+) -> str:
+    gemini_history = [
+        types.Content(
+            role="user" if m["role"] == "user" else "model",
+            parts=[types.Part.from_text(text=m["content"])],
+        )
+        for m in history
+    ]
+    chat = ai_client.aio.chats.create(
+        model=model_name,
+        history=gemini_history or None,
+        config=build_gen_config(use_tools=True),
     )
-    chat_sessions[channel_id] = (today_key, target_model, new_chat)
-    if len(chat_sessions) > MAX_SESSIONS:
-        chat_sessions.popitem(last=False)
-    return new_chat
+    contents: list[types.Part | str] = [prompt, *media_parts]
+    resp = await asyncio.wait_for(
+        chat.send_message(contents),
+        timeout=max(2.0, deadline - time.monotonic()),
+    )
+    reply = (resp.text or "").strip()
+
+    if not reply:
+        rem = deadline - time.monotonic()
+        if rem > 2.0:
+            resp2 = await asyncio.wait_for(
+                chat.send_message(
+                    "Tổng hợp thông tin vừa tìm được thành câu trả lời ngắn gọn bằng văn bản.",
+                    config=build_gen_config(use_tools=False),
+                ),
+                timeout=rem,
+            )
+            reply = (resp2.text or "").strip()
+    return reply
+
+
+async def ask_openrouter(
+    model_name: str,
+    history: list[dict[str, str]],
+    prompt: str,
+    raw_media: list[tuple[bytes, str]],
+    deadline: float,
+) -> str:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("Chưa cấu hình OPENROUTER_API_KEY trong file .env.")
+
+    messages: list[dict] = [{"role": "system", "content": build_effective_system_prompt()}]
+    messages.extend(history)
+
+    image_items = [
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+        }
+        for data, mime in raw_media
+        if mime.startswith("image/")
+    ]
+
+    if image_items:
+        messages.append({"role": "user", "content": [{"type": "text", "text": prompt}, *image_items]})
+    else:
+        messages.append({"role": "user", "content": prompt})
+
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/SmolSame/sameGPT",
+        "X-Title": "sameGPT Discord Bot",
+    }
+
+    async def _post_or(payload: dict, timeout_sec: float) -> dict:
+        timeout = aiohttp.ClientTimeout(total=max(3.0, timeout_sec))
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers=headers,
+                json=payload,
+            ) as resp:
+                body_text = await resp.text()
+                if resp.status != 200:
+                    err = RuntimeError(f"OpenRouter HTTP {resp.status}: {body_text[:250]}")
+                    setattr(err, "code", resp.status)
+                    raise err
+                return json.loads(body_text)
+
+    use_tools = True
+    for round_idx in range(3):
+        rem = deadline - time.monotonic()
+        if rem <= 2.0:
+            break
+
+        payload: dict = {
+            "model": model_name,
+            "messages": messages,
+        }
+        if is_persona_active:
+            payload["temperature"] = 1.15
+        if use_tools and round_idx < 2:
+            payload["tools"] = OPENROUTER_TOOLS_SCHEMA
+
+        try:
+            data = await _post_or(payload, rem)
+        except Exception as e:
+            if getattr(e, "code", None) in (400, 404) and (use_tools or image_items):
+                use_tools = False
+                if image_items:
+                    messages[-1] = {"role": "user", "content": prompt}
+                    image_items = []
+                continue
+            raise
+
+        choices = data.get("choices") or []
+        if not choices:
+            return ""
+        msg = choices[0].get("message") or {}
+        tool_calls = msg.get("tool_calls") or []
+
+        if tool_calls and round_idx < 2:
+            messages.append(msg)
+            for tc in tool_calls[:2]:
+                fn = tc.get("function") or {}
+                fn_name = fn.get("name", "")
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+
+                if fn_name == "web_search":
+                    tool_out = await web_search(str(args.get("query", prompt)))
+                elif fn_name == "read_webpage":
+                    tool_out = await read_webpage(str(args.get("url", "")))
+                else:
+                    tool_out = "Công cụ không khả dụng."
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", "call_1"),
+                        "content": tool_out,
+                    }
+                )
+            continue
+
+        content = msg.get("content") or ""
+        content = re.sub(r"<think>[\s\S]*?</think>", "", content, flags=re.I).strip()
+        return content
+
+    return ""
 
 
 def split_message(text: str, limit: int = 1950) -> list[str]:
@@ -422,8 +606,11 @@ def split_message(text: str, limit: int = 1950) -> list[str]:
     return chunks
 
 
-async def extract_attachments(attachments: list[discord.Attachment]) -> tuple[list[types.Part], list[str], list[str]]:
+async def extract_attachments(
+    attachments: list[discord.Attachment],
+) -> tuple[list[types.Part], list[tuple[bytes, str]], list[str], list[str]]:
     parts: list[types.Part] = []
+    raw_media: list[tuple[bytes, str]] = []
     blocks: list[str] = []
     warnings: list[str] = []
     for att in attachments:
@@ -441,9 +628,10 @@ async def extract_attachments(attachments: list[discord.Attachment]) -> tuple[li
             blocks.append(f"\n--- {att.filename} ---\n```{ext.lstrip('.')}\n{raw.decode('utf-8', errors='replace')}\n```")
         elif mime.startswith(("image/", "audio/")) or mime == "application/pdf":
             parts.append(types.Part.from_bytes(data=raw, mime_type=mime))
+            raw_media.append((raw, mime))
         else:
             warnings.append(f"Chưa hỗ trợ `{att.filename}`.")
-    return parts, blocks, warnings
+    return parts, raw_media, blocks, warnings
 
 
 intents = discord.Intents.default()
@@ -457,20 +645,21 @@ def is_owner(user_id: int) -> bool:
 
 @bot.event
 async def on_ready():
-    print(f"[ONLINE] {bot.user} (ID: {bot.user.id}) | Date: {get_vn_now().strftime('%Y-%m-%d')} | Top: {MODEL_TIERS[0]}")
+    or_status = "Enabled" if OPENROUTER_API_KEY else "Disabled"
+    print(f"[ONLINE] {bot.user} (ID: {bot.user.id}) | OpenRouter: {or_status} | Tiers: {len(MODEL_TIERS)}")
 
 
 @bot.command(name="help")
 async def help_command(ctx: commands.Context):
     active = get_candidate_models()[0] if get_candidate_models() else MODEL_TIERS[0]
-    mode = f"Tự động nhanh (`{active}`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
+    mode = f"Tự động (`{active}`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
     await ctx.reply(
         f"### 🤖 Hướng dẫn sử dụng {bot.user.display_name}\n"
         f"**Model:** {mode} | **Nhập vai:** `{current_persona_name}`\n\n"
         "• **Hỏi đáp & Đọc tệp:** Nhắn DM trực tiếp hoặc tag `@Bot` kèm câu hỏi, ảnh, PDF, file code hoặc link web.\n"
-        "• `!person <tên>` — Nhập vai nhân vật/người nổi tiếng (`!person reset` để về mặc định).\n"
+        "• `!person <tên>` — Nhập vai nhân vật (`!person reset` để về mặc định).\n"
         "• `!reset` — Xóa trí nhớ hội thoại của kênh/DM hiện tại.\n"
-        "• `!model` — Xem trạng thái model (`!model auto`, `!model lite`, `!model flash`, `!model hydrogen`)."
+        "• `!model` — Xem trạng thái xoay vòng model & danh sách lệnh tắt Gemini / OpenRouter."
     )
 
 
@@ -484,8 +673,18 @@ async def model_command(ctx: commands.Context, *, choice: str = ""):
         for i, m in enumerate(MODEL_TIERS, 1):
             rem = cooldown_until.get(m, 0.0) - now
             lines.append(f"  {i}. `{m}` — {'🟢 Sẵn sàng' if rem <= 0 else f'⏳ Chờ {format_duration(rem)}'}")
-        desc = "Tự động nhanh (`auto`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
-        await ctx.reply(f"**Chế độ:** {desc}\n" + "\n".join(lines))
+        desc = "Tự động xoay vòng (`auto`)" if auto_tier_mode else f"Ghim cứng (`{pinned_model}`)"
+        or_note = (
+            "• **OpenRouter:** `!model or` | `nemotron` | `ultra` | `gemma` | `muse` | `particle`"
+            if OPENROUTER_API_KEY
+            else "• *(Chưa nạp `OPENROUTER_API_KEY` trong `.env`)*"
+        )
+        await ctx.reply(
+            f"**Chế độ:** {desc}\n"
+            + "\n".join(lines)
+            + "\n\n• **Gemini:** `!model auto` | `lite` | `flash` | `hydrogen`\n"
+            + or_note
+        )
         return
 
     if not is_owner(ctx.author.id):
@@ -495,10 +694,14 @@ async def model_command(ctx: commands.Context, *, choice: str = ""):
     if val.lower() == "auto":
         auto_tier_mode = True
         cooldown_until.clear()
-        await ctx.reply("✅ Đã bật chế độ **Tự động tốc độ cao**.")
+        await ctx.reply("✅ Đã bật chế độ **Tự động xoay vòng** (Gemini + OpenRouter).")
         return
 
     resolved = MODEL_ALIASES.get(val.lower(), val)
+    if is_openrouter_model(resolved) and not OPENROUTER_API_KEY:
+        await ctx.reply("⚠️ Bạn chưa thêm `OPENROUTER_API_KEY` vào file `.env` nên chưa dùng được model OpenRouter.")
+        return
+
     auto_tier_mode = False
     pinned_model = resolved
     cooldown_until.pop(resolved, None)
@@ -507,7 +710,7 @@ async def model_command(ctx: commands.Context, *, choice: str = ""):
 
 @bot.command(name="reset")
 async def reset_command(ctx: commands.Context):
-    chat_sessions.pop(ctx.channel.id, None)
+    channel_histories.pop(ctx.channel.id, None)
     await ctx.reply("🧹 Đã xóa bộ nhớ hội thoại của kênh này.")
 
 
@@ -522,13 +725,13 @@ async def person_command(ctx: commands.Context, *, name: str = ""):
         is_persona_active = False
         current_persona_name = "Mặc định (Trợ lý Q&A)"
         current_custom_prompt = CUSTOM_BASE_PROMPT
-        chat_sessions.clear()
+        channel_histories.clear()
         await ctx.reply("Đã về trợ lý mặc định.")
         return
     is_persona_active = True
     current_persona_name = target
     current_custom_prompt = build_persona_prompt(target)
-    chat_sessions.clear()
+    channel_histories.clear()
     await ctx.reply(f"🎭 Đã bật nhập vai: **{target}**.")
 
 
@@ -559,13 +762,12 @@ async def on_message(message: discord.Message):
 
     async with message.channel.typing():
         try:
-            parts, blocks, warnings = await extract_attachments(message.attachments)
+            parts, raw_media, blocks, warnings = await extract_attachments(message.attachments)
             if not prompt:
                 prompt = "Phân tích và giải đáp chi tiết nội dung đính kèm."
             if blocks:
                 prompt += "\n" + "\n".join(blocks)
 
-            contents: list[types.Part | str] = [prompt, *parts]
             candidates = get_candidate_models()
             if not candidates:
                 now = time.time()
@@ -575,35 +777,28 @@ async def on_message(message: discord.Message):
                 await message.reply(f"⏳ Các model đang tạm chạm giới hạn, tự mở lại sau **{wait_str}**.")
                 return
 
+            history = get_channel_history(message.channel.id)
             reply_text = ""
+
             for idx, model_name in enumerate(candidates):
                 rem = deadline - time.monotonic()
                 if rem <= 1.5:
                     break
-                step_timeout = min(9.5, rem) if idx < len(candidates) - 1 else rem
+                step_deadline = time.monotonic() + (min(6.5, rem) if idx < len(candidates) - 1 else rem)
 
                 try:
-                    chat = get_or_create_chat(message.channel.id, model_name)
-                    resp = await asyncio.wait_for(chat.send_message(contents), timeout=step_timeout)
-                    reply_text = (resp.text or "").strip()
+                    if is_openrouter_model(model_name):
+                        reply_text = await ask_openrouter(model_name, history, prompt, raw_media, step_deadline)
+                    else:
+                        reply_text = await ask_gemini(model_name, history, prompt, parts, step_deadline)
 
-                    if not reply_text:
-                        rem2 = deadline - time.monotonic()
-                        if rem2 > 2.0:
-                            resp2 = await asyncio.wait_for(
-                                chat.send_message(
-                                    "Tổng hợp thông tin vừa tìm được thành câu trả lời ngắn gọn bằng văn bản.",
-                                    config=build_gen_config(model_name, use_tools=False),
-                                ),
-                                timeout=rem2,
-                            )
-                            reply_text = (resp2.text or "").strip()
                     if reply_text:
                         break
                 except asyncio.TimeoutError:
                     register_cooldown(model_name, "overload")
                     continue
                 except Exception as err:
+                    print(f"[MODEL ERROR] {model_name}: {err}")
                     reason = classify_fallback_error(err)
                     if reason is not None:
                         register_cooldown(model_name, reason)
@@ -612,6 +807,8 @@ async def on_message(message: discord.Message):
 
             if not reply_text:
                 reply_text = "Hệ thống đang bận hoặc quá thời gian phản hồi, bạn thử gửi lại nhé."
+            else:
+                append_channel_history(message.channel.id, prompt, reply_text)
 
             reply_text = clean_discord_math(reply_text)
 
@@ -627,7 +824,7 @@ async def on_message(message: discord.Message):
         except errors.APIError as e:
             await message.reply(f"Lỗi từ Gemini API (mã {e.code}): {e.message}")
         except Exception as e:
-            await message.reply(f"Lỗi xử lý: `{type(e).__name__}`")
+            await message.reply(f"Lỗi xử lý ({type(e).__name__}): {e}")
 
 
 if __name__ == "__main__":
